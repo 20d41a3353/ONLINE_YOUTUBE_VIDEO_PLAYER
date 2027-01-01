@@ -1,0 +1,31 @@
+OFFLINE VIDEO PLAYER
+====================
+Image: video-player:1.0
+Architecture: linux/amd64
+Container port: 80
+Maximum resolution: 2160p
+Video codec: H.264
+Audio codec: AAC
+Video quality: CRF 18
+Archive: 7-Zip
+Chunk size: 20m
+Build date: Fri Jan  1 18:29:04 UTC 2027
+Git commit: 976d948530da52af47bb70d4e7f424d2f4d82e28
+Workflow run: 53179978729
+
+Total videos:
+1
+
+Docker TAR size:
+223M	video-player.tar
+
+Compressed archive size:
+223M	output
+
+Total archive volumes:
+12
+
+Nginx validation: PASSED
+Video streaming validation: PASSED
+Archive validation: PASSED
+Checksum validation: PASSED
