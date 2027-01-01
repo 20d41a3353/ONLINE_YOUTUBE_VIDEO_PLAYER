@@ -1,34 +1,678 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
+
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Container Video Library</title>
-  <style>
-    body { font-family: system-ui, sans-serif; background: #111; color: #eee; max-width: 960px; margin: 2rem auto; padding: 0 1rem; }
-    video { width: 100%; max-height: 70vh; background: #000; border-radius: 8px; }
-    .list { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 1rem; }
-    button { padding: 0.5rem 0.8rem; border: 0; border-radius: 6px; cursor: pointer; }
-  </style>
+
+    <meta charset="UTF-8">
+
+    <meta name="viewport"
+          content="width=device-width, initial-scale=1">
+
+    <title>OfflineTube</title>
+
+    <style>
+
+        * {
+            box-sizing: border-box;
+        }
+
+        body {
+            margin: 0;
+            background: #0f0f0f;
+            color: #ffffff;
+            font-family: Arial, sans-serif;
+        }
+
+        header {
+            background: #181818;
+            padding: 18px 25px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            border-bottom: 1px solid #333;
+        }
+
+        .logo {
+            font-size: 25px;
+            font-weight: bold;
+        }
+
+        .logo span {
+            color: #ff4545;
+        }
+
+        #videoCount {
+            color: #aaaaaa;
+            font-size: 14px;
+        }
+
+        .layout {
+            display: flex;
+            min-height: calc(100vh - 70px);
+        }
+
+        .sidebar {
+            width: 330px;
+            background: #181818;
+            padding: 15px;
+            overflow-y: auto;
+            max-height: calc(100vh - 70px);
+        }
+
+        .main {
+            flex: 1;
+            min-width: 0;
+            padding: 25px;
+        }
+
+        input, select, button {
+            background: #303030;
+            color: white;
+            border: 1px solid #444;
+            border-radius: 8px;
+            padding: 12px;
+        }
+
+        input {
+            width: 100%;
+            outline: none;
+        }
+
+        button {
+            cursor: pointer;
+        }
+
+        button:hover {
+            background: #505050;
+        }
+
+        video {
+            width: 100%;
+            max-height: 75vh;
+            background: black;
+            border-radius: 12px;
+        }
+
+        .video-item {
+            padding: 15px;
+            margin: 8px 0;
+            border-radius: 8px;
+            background: #252525;
+            cursor: pointer;
+            overflow-wrap: anywhere;
+        }
+
+        .video-item:hover {
+            background: #353535;
+        }
+
+        .video-item.active {
+            background: #383838;
+            border-left: 4px solid #ff4545;
+        }
+
+        .controls {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+            margin-top: 15px;
+        }
+
+        #title {
+            font-size: 22px;
+            overflow-wrap: anywhere;
+        }
+
+        #status {
+            color: #aaaaaa;
+            font-size: 14px;
+            margin-top: 15px;
+        }
+
+        .video-size {
+            color: #aaaaaa;
+            font-size: 12px;
+            margin-top: 6px;
+        }
+
+        @media (max-width: 800px) {
+
+            .layout {
+                flex-direction: column-reverse;
+            }
+
+            .sidebar {
+                width: 100%;
+                max-height: 500px;
+            }
+
+            .main {
+                padding: 12px;
+            }
+
+        }
+
+    </style>
+
 </head>
+
 <body>
-  <div class="list" id="buttons"></div>
-  <video id="player" controls preload="metadata" playsinline></video>
-  <script>
-    fetch('/videos/')
-      .then(r => r.text())
-      .then(html => {
-        const files = [...html.matchAll(/href="([^"]+\.mp4)"/g)].map(m => m[1]);
-        const buttons = document.getElementById('buttons');
-        const player = document.getElementById('player');
-        files.forEach((f, i) => {
-          const btn = document.createElement('button');
-          btn.textContent = f;
-          btn.onclick = () => { player.src = '/videos/' + f; player.play(); };
-          buttons.appendChild(btn);
-          if (i === 0) player.src = '/videos/' + f;
+
+<header>
+
+    <div class="logo">
+        <span>▶</span> OfflineTube
+    </div>
+
+    <div id="videoCount">Loading...</div>
+
+</header>
+
+<div class="layout">
+
+    <aside class="sidebar">
+
+        <input
+            id="search"
+            placeholder="Search videos..."
+            oninput="renderVideos()"
+        >
+
+        <h3>Video Library</h3>
+
+        <div id="videoList"></div>
+
+    </aside>
+
+    <main class="main">
+
+        <video
+            id="player"
+            controls
+            playsinline
+            preload="metadata">
+        </video>
+
+        <h2 id="title">Select a video</h2>
+
+        <div class="controls">
+
+            <button onclick="previousVideo()">
+                Previous
+            </button>
+
+            <button onclick="seek(-10)">
+                -10s
+            </button>
+
+            <button onclick="togglePlayback()">
+                Play / Pause
+            </button>
+
+            <button onclick="seek(10)">
+                +10s
+            </button>
+
+            <button onclick="nextVideo()">
+                Next
+            </button>
+
+            <select id="speed" onchange="changeSpeed()">
+
+                <option value="0.25">0.25x</option>
+                <option value="0.5">0.5x</option>
+                <option value="0.75">0.75x</option>
+                <option value="1" selected>1x</option>
+                <option value="1.25">1.25x</option>
+                <option value="1.5">1.5x</option>
+                <option value="1.75">1.75x</option>
+                <option value="2">2x</option>
+                <option value="2.5">2.5x</option>
+                <option value="3">3x</option>
+
+            </select>
+
+            <button onclick="fullscreen()">
+                Fullscreen
+            </button>
+
+            <button onclick="pictureInPicture()">
+                PiP
+            </button>
+
+        </div>
+
+        <div id="status">
+            Offline video player
+        </div>
+
+    </main>
+
+</div>
+
+<script>
+
+    const player = document.getElementById("player");
+
+    let videos = [];
+
+    let currentIndex = -1;
+
+    let currentFile = null;
+
+    let restoringPosition = false;
+
+    function setStatus(message) {
+
+        document.getElementById("status").textContent = message;
+
+    }
+
+    function readStorage(key, fallback = null) {
+
+        try {
+
+            return localStorage.getItem(key) ?? fallback;
+
+        } catch {
+
+            return fallback;
+
+        }
+
+    }
+
+    function writeStorage(key, value) {
+
+        try {
+
+            localStorage.setItem(key, value);
+
+        } catch {
+
+            // Playback continues if storage is unavailable.
+
+        }
+
+    }
+
+    async function loadVideos() {
+
+        try {
+
+            const response = await fetch(
+                "/videos/manifest.json",
+                { cache: "no-store" }
+            );
+
+            if (!response.ok) {
+
+                throw new Error("Unable to load video library");
+
+            }
+
+            videos = await response.json();
+
+            document.getElementById("videoCount").textContent =
+                `${videos.length} videos available`;
+
+            renderVideos();
+
+            if (videos.length > 0) {
+
+                const lastFile = readStorage("lastVideo");
+
+                const savedIndex = videos.findIndex(
+                    video => video.file === lastFile
+                );
+
+                playVideo(
+                    savedIndex >= 0 ? savedIndex : 0,
+                    false
+                );
+
+            } else {
+
+                setStatus("No videos available");
+
+            }
+
+        } catch (error) {
+
+            setStatus(error.message);
+
+        }
+
+    }
+
+    function formatSize(bytes) {
+
+        if (!bytes) return "";
+
+        return `${(bytes / 1048576).toFixed(1)} MiB`;
+
+    }
+
+    function renderVideos() {
+
+        const search = document
+            .getElementById("search")
+            .value
+            .toLowerCase();
+
+        const list = document.getElementById("videoList");
+
+        list.replaceChildren();
+
+        videos.forEach((video, index) => {
+
+            if (!video.title.toLowerCase().includes(search)) {
+
+                return;
+
+            }
+
+            const item = document.createElement("div");
+
+            item.className = "video-item";
+
+            if (index === currentIndex) {
+
+                item.classList.add("active");
+
+            }
+
+            const title = document.createElement("div");
+
+            title.textContent = `${index + 1}. ${video.title}`;
+
+            const size = document.createElement("div");
+
+            size.className = "video-size";
+
+            size.textContent = formatSize(video.size_bytes);
+
+            item.appendChild(title);
+
+            item.appendChild(size);
+
+            item.onclick = () => playVideo(index);
+
+            list.appendChild(item);
+
         });
-      });
-  </script>
+
+    }
+
+    function savePosition() {
+
+        if (
+            currentFile &&
+            !restoringPosition &&
+            Number.isFinite(player.duration) &&
+            Number.isFinite(player.currentTime)
+        ) {
+
+            writeStorage(
+                `position:${currentFile}`,
+                player.currentTime
+            );
+
+        }
+
+    }
+
+    function playVideo(index, autoplay = true) {
+
+        if (index < 0 || index >= videos.length) {
+
+            return;
+
+        }
+
+        savePosition();
+
+        player.pause();
+
+        restoringPosition = true;
+
+        currentIndex = index;
+
+        const video = videos[index];
+
+        currentFile = video.file;
+
+        player.src =
+            "/videos/" + encodeURIComponent(video.file);
+
+        document.getElementById("title").textContent =
+            video.title;
+
+        writeStorage("lastVideo", video.file);
+
+        renderVideos();
+
+        player.onloadedmetadata = () => {
+
+            const savedPosition = Number(
+                readStorage(`position:${video.file}`, "0")
+            );
+
+            if (
+                Number.isFinite(savedPosition) &&
+                savedPosition > 0 &&
+                savedPosition < player.duration - 5
+            ) {
+
+                player.currentTime = savedPosition;
+
+            }
+
+            restoringPosition = false;
+
+            changeSpeed();
+
+            setStatus("Ready for offline playback");
+
+            if (autoplay) {
+
+                player.play().catch(error => {
+
+                    setStatus(error.message);
+
+                });
+
+            }
+
+        };
+
+        player.load();
+
+    }
+
+    function nextVideo() {
+
+        if (currentIndex + 1 < videos.length) {
+
+            playVideo(currentIndex + 1);
+
+        }
+
+    }
+
+    function previousVideo() {
+
+        if (currentIndex > 0) {
+
+            playVideo(currentIndex - 1);
+
+        }
+
+    }
+
+    function seek(seconds) {
+
+        if (!Number.isFinite(player.duration)) return;
+
+        player.currentTime = Math.max(
+            0,
+            Math.min(
+                player.duration,
+                player.currentTime + seconds
+            )
+        );
+
+    }
+
+    function togglePlayback() {
+
+        if (!currentFile) return;
+
+        if (player.paused) {
+
+            player.play().catch(console.error);
+
+        } else {
+
+            player.pause();
+
+        }
+
+    }
+
+    function changeSpeed() {
+
+        player.playbackRate = Number(
+            document.getElementById("speed").value
+        );
+
+    }
+
+    async function fullscreen() {
+
+        try {
+
+            if (document.fullscreenElement) {
+
+                await document.exitFullscreen();
+
+            } else {
+
+                await player.requestFullscreen();
+
+            }
+
+        } catch (error) {
+
+            setStatus(error.message);
+
+        }
+
+    }
+
+    async function pictureInPicture() {
+
+        try {
+
+            if (!document.pictureInPictureEnabled) {
+
+                setStatus("Picture-in-picture is not supported");
+
+                return;
+
+            }
+
+            if (document.pictureInPictureElement) {
+
+                await document.exitPictureInPicture();
+
+            } else {
+
+                await player.requestPictureInPicture();
+
+            }
+
+        } catch (error) {
+
+            setStatus(error.message);
+
+        }
+
+    }
+
+    player.addEventListener("timeupdate", savePosition);
+
+    player.addEventListener("pause", savePosition);
+
+    player.addEventListener("ended", () => {
+
+        nextVideo();
+
+    });
+
+    player.addEventListener("error", () => {
+
+        restoringPosition = false;
+
+        setStatus("Unable to play this video");
+
+    });
+
+    window.addEventListener("beforeunload", savePosition);
+
+    document.addEventListener("keydown", event => {
+
+        if (
+            ["INPUT", "SELECT", "TEXTAREA", "BUTTON"]
+                .includes(event.target.tagName)
+        ) {
+
+            return;
+
+        }
+
+        switch (event.key.toLowerCase()) {
+
+            case " ":
+            case "k":
+                event.preventDefault();
+                togglePlayback();
+                break;
+
+            case "arrowleft":
+                event.preventDefault();
+                seek(-10);
+                break;
+
+            case "arrowright":
+                event.preventDefault();
+                seek(10);
+                break;
+
+            case "f":
+                fullscreen();
+                break;
+
+            case "m":
+                player.muted = !player.muted;
+                break;
+
+            case "n":
+                nextVideo();
+                break;
+
+            case "p":
+                previousVideo();
+                break;
+
+        }
+
+    });
+
+    loadVideos();
+
+</script>
+
 </body>
+
 </html>
