@@ -1,0 +1,816 @@
+name: Build Offline Video Player
+
+on:
+
+  workflow_dispatch:
+
+  push:
+    branches:
+      - main
+    paths:
+      - 'youtube_urls.txt'
+      - 'Dockerfile'
+      - 'index.html'
+      - '.dockerignore'
+      - '.github/workflows/build-video-player.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: offline-video-player-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+
+  build-video-player:
+
+    runs-on: ubuntu-latest
+
+    timeout-minutes: 360
+
+    env:
+
+      IMAGE_NAME: video-player:1.0
+
+      TAR_FILE: video-player.tar
+
+      ARCHIVE_NAME: video-player.7z
+
+      OUTPUT_DIR: output
+
+      MAX_HEIGHT: '2160'
+
+      CHUNK_SIZE: 20m
+
+      VIDEO_CRF: '18'
+
+    steps:
+
+      # ==========================================
+      # 01. Checkout Repository
+      # ==========================================
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # ==========================================
+      # 02. Setup Python
+      # ==========================================
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      # ==========================================
+      # 03. Setup Deno
+      # ==========================================
+
+      - name: Setup Deno
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      # ==========================================
+      # 04. Install Dependencies
+      # ==========================================
+
+      - name: Install dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          sudo apt-get update
+
+          sudo apt-get install -y \
+            ffmpeg \
+            p7zip-full
+
+          python -m pip install --upgrade pip
+
+          python -m pip install --upgrade \
+            "yt-dlp[default]"
+
+          echo "Python:"
+          python --version
+
+          echo "Deno:"
+          deno --version
+
+          echo "yt-dlp:"
+          yt-dlp --version
+
+          echo "FFmpeg:"
+          ffmpeg -version
+
+          echo "Docker:"
+          docker --version
+
+          echo "Disk space:"
+          df -h
+
+      # ==========================================
+      # 05. Prepare Directories
+      # ==========================================
+
+      - name: Prepare directories
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          rm -rf downloads videos
+
+          mkdir -p downloads
+          mkdir -p videos
+          mkdir -p "$OUTPUT_DIR"
+
+          if [ ! -s youtube_urls.txt ]; then
+
+            echo "ERROR: youtube_urls.txt is missing or empty"
+
+            exit 1
+
+          fi
+
+      # ==========================================
+      # 06. Download YouTube Videos
+      # ==========================================
+
+      - name: Download YouTube videos
+        shell: bash
+
+        env:
+          YOUTUBE_COOKIES: ${{ secrets.YOUTUBE_COOKIES }}
+
+        run: |
+          set -euo pipefail
+
+          if [ -z "${YOUTUBE_COOKIES:-}" ]; then
+
+            echo "ERROR: YOUTUBE_COOKIES secret is missing"
+
+            exit 1
+
+          fi
+
+          COOKIE_FILE="$(mktemp)"
+
+          chmod 600 "$COOKIE_FILE"
+
+          trap 'rm -f "$COOKIE_FILE"' EXIT
+
+          printf '%s\n' "$YOUTUBE_COOKIES" \
+            | sed 's/\r$//' > "$COOKIE_FILE"
+
+          if ! head -n 1 "$COOKIE_FILE" \
+            | grep -Eq '^# (Netscape )?HTTP Cookie File'; then
+
+            echo "ERROR: Invalid Netscape cookies format"
+
+            exit 1
+
+          fi
+
+          echo "Starting video downloads"
+
+          yt-dlp \
+            --cookies "$COOKIE_FILE" \
+            --js-runtimes deno \
+            --batch-file youtube_urls.txt \
+            --no-playlist \
+            --newline \
+            --retries 5 \
+            --fragment-retries 5 \
+            --socket-timeout 60 \
+            --format "bv*[height<=${MAX_HEIGHT}]+ba/b[height<=${MAX_HEIGHT}]" \
+            --merge-output-format mkv \
+            --windows-filenames \
+            --trim-filenames 180 \
+            --output "downloads/%(title)s [%(id)s].%(ext)s"
+
+          echo "Download completed"
+
+          ls -lh downloads/
+
+          du -sh downloads/
+
+      # ==========================================
+      # 07. Convert Videos to Browser-Compatible MP4
+      # ==========================================
+
+      - name: Convert videos to MP4
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          shopt -s nullglob
+
+          files=(downloads/*)
+
+          if [ "${#files[@]}" -eq 0 ]; then
+
+            echo "ERROR: No downloaded videos found"
+
+            exit 1
+
+          fi
+
+          for input in "${files[@]}"; do
+
+            [ -f "$input" ] || continue
+
+            filename="$(basename "$input")"
+
+            name="${filename%.*}"
+
+            echo "===================================="
+            echo "Processing: $filename"
+            echo "===================================="
+
+            ffmpeg \
+              -nostdin \
+              -hide_banner \
+              -loglevel warning \
+              -stats \
+              -y \
+              -i "$input" \
+              -map 0:v:0 \
+              -map '0:a:0?' \
+              -c:v libx264 \
+              -preset fast \
+              -crf "$VIDEO_CRF" \
+              -vf "pad=ceil(iw/2)*2:ceil(ih/2)*2" \
+              -pix_fmt yuv420p \
+              -c:a aac \
+              -b:a 192k \
+              -movflags +faststart \
+              "videos/${name}.mp4"
+
+            ffprobe \
+              -v error \
+              -show_entries format=duration,size \
+              -show_entries stream=codec_name,width,height \
+              -of json \
+              "videos/${name}.mp4"
+
+            rm -f "$input"
+
+          done
+
+          echo "Conversion completed"
+
+          ls -lh videos/
+
+          du -sh videos/
+
+      # ==========================================
+      # 08. Generate Video Manifest
+      # ==========================================
+
+      - name: Generate video manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python <<'PY'
+
+          import json
+          import subprocess
+
+          from pathlib import Path
+
+          directory = Path("videos")
+
+          videos = []
+
+          for file in sorted(directory.glob("*.mp4")):
+
+              probe = subprocess.check_output(
+                  [
+                      "ffprobe",
+                      "-v", "error",
+                      "-show_streams",
+                      "-show_format",
+                      "-of", "json",
+                      str(file)
+                  ],
+                  text=True
+              )
+
+              metadata = json.loads(probe)
+
+              video_stream = next(
+                  stream
+                  for stream in metadata["streams"]
+                  if stream["codec_type"] == "video"
+              )
+
+              videos.append({
+                  "title": file.stem,
+                  "file": file.name,
+                  "size_bytes": file.stat().st_size,
+                  "duration_seconds": float(
+                      metadata["format"]["duration"]
+                  ),
+                  "width": video_stream["width"],
+                  "height": video_stream["height"],
+                  "codec": video_stream["codec_name"]
+              })
+
+          if not videos:
+
+              raise RuntimeError("No MP4 videos found")
+
+          manifest = directory / "manifest.json"
+
+          manifest.write_text(
+              json.dumps(
+                  videos,
+                  indent=4,
+                  ensure_ascii=False
+              ),
+              encoding="utf-8"
+          )
+
+          print(f"Total videos: {len(videos)}")
+
+          print(f"Manifest: {manifest}")
+
+          PY
+
+      # ==========================================
+      # 09. Check Disk Space
+      # ==========================================
+
+      - name: Check disk space
+        shell: bash
+        run: |
+          df -h
+
+          du -sh videos/
+
+      # ==========================================
+      # 10. Build Docker Image
+      # ==========================================
+
+      - name: Build Docker image
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          docker build \
+            --platform linux/amd64 \
+            --tag "$IMAGE_NAME" \
+            .
+
+          docker image inspect "$IMAGE_NAME" \
+            --format='Image size: {{.Size}} bytes'
+
+          docker images
+
+      # ==========================================
+      # 11. Validate Nginx Configuration
+      # ==========================================
+
+      - name: Validate Nginx configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          docker run \
+            --rm \
+            --entrypoint nginx \
+            "$IMAGE_NAME" \
+            -t
+
+      # ==========================================
+      # 12. Test Docker Container
+      # ==========================================
+
+      - name: Test Docker container
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          CONTAINER_NAME="video-player-test"
+
+          docker rm -f "$CONTAINER_NAME" \
+            2>/dev/null || true
+
+          docker run -d \
+            --name "$CONTAINER_NAME" \
+            -p 127.0.0.1::80 \
+            "$IMAGE_NAME"
+
+          cleanup() {
+
+            docker rm -f "$CONTAINER_NAME" \
+              >/dev/null 2>&1 || true
+
+          }
+
+          trap cleanup EXIT
+
+          HOST_PORT="$(
+            docker inspect \
+              --format='{{(index (index .NetworkSettings.Ports "80/tcp") 0).HostPort}}' \
+              "$CONTAINER_NAME"
+          )"
+
+          BASE_URL="http://127.0.0.1:${HOST_PORT}"
+
+          echo "Testing container at ${BASE_URL}"
+
+          READY=false
+
+          for attempt in $(seq 1 30); do
+
+            echo "Health check: ${attempt}/30"
+
+            RUNNING="$(
+              docker inspect \
+                --format='{{.State.Running}}' \
+                "$CONTAINER_NAME"
+            )"
+
+            if [ "$RUNNING" != "true" ]; then
+
+              echo "Container stopped unexpectedly"
+
+              break
+
+            fi
+
+            if curl \
+              --silent \
+              --fail \
+              --connect-timeout 3 \
+              --max-time 5 \
+              "${BASE_URL}/" \
+              -o /dev/null; then
+
+              READY=true
+
+              break
+
+            fi
+
+            sleep 2
+
+          done
+
+          if [ "$READY" != "true" ]; then
+
+            echo "ERROR: Container failed health check"
+
+            docker ps -a
+
+            docker logs "$CONTAINER_NAME" || true
+
+            docker inspect \
+              --format='{{json .State}}' \
+              "$CONTAINER_NAME" || true
+
+            exit 1
+
+          fi
+
+          echo "Nginx is ready"
+
+          echo "Testing video manifest"
+
+          curl \
+            --silent \
+            --show-error \
+            --fail \
+            --retry 5 \
+            --retry-all-errors \
+            --retry-delay 2 \
+            --max-time 15 \
+            "${BASE_URL}/videos/manifest.json" \
+            -o /tmp/test-manifest.json
+
+          python -m json.tool /tmp/test-manifest.json
+
+          echo "Testing actual video streaming"
+
+          export BASE_URL
+
+          python <<'PY'
+
+          import json
+          import os
+          import urllib.parse
+          import urllib.request
+
+          with open("/tmp/test-manifest.json") as file:
+
+              videos = json.load(file)
+
+          assert videos, "Video manifest is empty"
+
+          for video in videos:
+
+              url = (
+                  os.environ["BASE_URL"]
+                  + "/videos/"
+                  + urllib.parse.quote(
+                      video["file"],
+                      safe=""
+                  )
+              )
+
+              request = urllib.request.Request(
+                  url,
+                  headers={
+                      "Range": "bytes=0-1023"
+                  }
+              )
+
+              with urllib.request.urlopen(
+                  request,
+                  timeout=15
+              ) as response:
+
+                  assert response.status == 206, (
+                      f"Range request failed: {response.status}"
+                  )
+
+                  assert response.read(1024), (
+                      "Empty video response"
+                  )
+
+                  print(
+                      f"Video streaming OK: {video['title']}"
+                  )
+
+          PY
+
+          echo "Container logs:"
+
+          docker logs "$CONTAINER_NAME"
+
+          echo "Docker image validation successful"
+
+      # ==========================================
+      # 13. Export Docker Image
+      # ==========================================
+
+      - name: Export Docker image
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          docker save \
+            -o "$TAR_FILE" \
+            "$IMAGE_NAME"
+
+          test -s "$TAR_FILE"
+
+          ls -lh "$TAR_FILE"
+
+      # ==========================================
+      # 14. Clean Previous Output
+      # ==========================================
+
+      - name: Clean previous output
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p "$OUTPUT_DIR"
+
+          rm -f "$OUTPUT_DIR"/"$ARCHIVE_NAME".*
+
+          rm -f "$OUTPUT_DIR"/SHA256SUMS.txt
+
+          rm -f "$OUTPUT_DIR"/BUILD_INFO.txt
+
+      # ==========================================
+      # 15. Compress and Split Docker Image
+      # ==========================================
+
+      - name: Compress and split into 20 MiB chunks
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          7z a \
+            -t7z \
+            -mx=1 \
+            -mmt=on \
+            -v"$CHUNK_SIZE" \
+            "$OUTPUT_DIR/$ARCHIVE_NAME" \
+            "$TAR_FILE"
+
+          echo "Generated archive volumes:"
+
+          ls -lh "$OUTPUT_DIR"/"$ARCHIVE_NAME".*
+
+      # ==========================================
+      # 16. Validate 7-Zip Archive
+      # ==========================================
+
+      - name: Validate split archive
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          test -s "$OUTPUT_DIR/$ARCHIVE_NAME.001"
+
+          7z t "$OUTPUT_DIR/$ARCHIVE_NAME.001"
+
+          echo "Archive integrity verified"
+
+      # ==========================================
+      # 17. Generate SHA256 Checksums
+      # ==========================================
+
+      - name: Generate and validate checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$OUTPUT_DIR"
+
+          sha256sum "$ARCHIVE_NAME".* \
+            > SHA256SUMS.txt
+
+          sha256sum -c SHA256SUMS.txt
+
+      # ==========================================
+      # 18. Generate Build Information
+      # ==========================================
+
+      - name: Generate build information
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          {
+
+            echo "OFFLINE VIDEO PLAYER"
+            echo "===================="
+
+            echo "Image: $IMAGE_NAME"
+
+            echo "Architecture: linux/amd64"
+
+            echo "Container port: 80"
+
+            echo "Maximum download height: $MAX_HEIGHT"
+
+            echo "Video format: MP4"
+
+            echo "Video codec: H.264"
+
+            echo "Audio codec: AAC"
+
+            echo "Video CRF: $VIDEO_CRF"
+
+            echo "Archive format: 7-Zip"
+
+            echo "Chunk size: $CHUNK_SIZE"
+
+            echo "Build date: $(date -u)"
+
+            echo "Git commit: $GITHUB_SHA"
+
+            echo "Workflow run: $GITHUB_RUN_ID"
+
+            echo ""
+
+            echo "Total videos:"
+
+            find videos \
+              -maxdepth 1 \
+              -name '*.mp4' \
+              | wc -l
+
+            echo ""
+
+            echo "Docker TAR size:"
+
+            du -h "$TAR_FILE"
+
+            echo ""
+
+            echo "Compressed output size:"
+
+            du -sh "$OUTPUT_DIR"
+
+            echo ""
+
+            echo "Total archive chunks:"
+
+            find "$OUTPUT_DIR" \
+              -maxdepth 1 \
+              -name "$ARCHIVE_NAME.*" \
+              | wc -l
+
+            echo ""
+
+            echo "Container validation: PASSED"
+
+            echo "Video streaming validation: PASSED"
+
+            echo "Archive validation: PASSED"
+
+            echo "Checksum validation: PASSED"
+
+          } > "$OUTPUT_DIR/BUILD_INFO.txt"
+
+          cat "$OUTPUT_DIR/BUILD_INFO.txt"
+
+      # ==========================================
+      # 19. Push Output to GitHub
+      # ==========================================
+
+      - name: Push output chunks to GitHub
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ "$GITHUB_REF_TYPE" != "branch" ]; then
+
+            echo "ERROR: Workflow must run on a branch"
+
+            exit 1
+
+          fi
+
+          git config user.name "github-actions[bot]"
+
+          git config user.email \
+            "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -A "$OUTPUT_DIR/"
+
+          if git diff --cached --quiet; then
+
+            echo "No output changes"
+
+          else
+
+            git commit \
+              -m "Build offline video player - Run ${GITHUB_RUN_NUMBER}"
+
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+
+          fi
+
+      # ==========================================
+      # 20. GitHub Actions Summary
+      # ==========================================
+
+      - name: Generate workflow summary
+        shell: bash
+        run: |
+          {
+
+            echo "## Offline Video Player"
+
+            echo ""
+
+            echo "**Build Status:** Successful"
+
+            echo ""
+
+            echo '```text'
+
+            cat "$OUTPUT_DIR/BUILD_INFO.txt"
+
+            echo '```'
+
+            echo ""
+
+            echo "### Generated files"
+
+            echo '```text'
+
+            ls -lh "$OUTPUT_DIR/"
+
+            echo '```'
+
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # ==========================================
+      # 21. Cleanup
+      # ==========================================
+
+      - name: Cleanup temporary files
+        if: always()
+        shell: bash
+        run: |
+
+          docker rm -f video-player-test \
+            2>/dev/null || true
+
+          rm -rf downloads/
+
+          rm -rf videos/
+
+          rm -f "$TAR_FILE"
+
+          rm -f /tmp/test-manifest.json
