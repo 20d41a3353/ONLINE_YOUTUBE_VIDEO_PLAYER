@@ -17,6 +17,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+
   build-video-player:
 
     runs-on: ubuntu-latest
@@ -25,24 +26,40 @@ jobs:
 
     steps:
 
-      # 1. Checkout repository
+      # ==========================================
+      # 1. Checkout Repository
+      # ==========================================
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # ==========================================
       # 2. Setup Python
+      # ==========================================
+
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+
+      # ==========================================
+      # 3. Setup Deno JavaScript Runtime
+      # ==========================================
 
       - name: Setup Deno
         uses: denoland/setup-deno@v2
         with:
           deno-version: v2.x
 
-      # 3. Install required packages
+      # ==========================================
+      # 4. Install Dependencies
+      # ==========================================
+
       - name: Install dependencies
+        shell: bash
         run: |
+          set -euo pipefail
+
           sudo apt-get update
 
           sudo apt-get install -y \
@@ -54,59 +71,112 @@ jobs:
           python -m pip install --upgrade \
             "yt-dlp[default]"
 
+          echo "Installed versions:"
+
+          python --version
           deno --version
           yt-dlp --version
           ffmpeg -version
           docker --version
 
-      # 4. Create required directories
+      # ==========================================
+      # 5. Create Directories
+      # ==========================================
+
       - name: Create directories
         run: |
           mkdir -p downloads
           mkdir -p videos
           mkdir -p output
 
-      # 5. Download high-resolution videos
+      # ==========================================
+      # 6. Download YouTube Videos
+      # ==========================================
+
       - name: Download YouTube videos
         shell: bash
+
+        env:
+          YOUTUBE_COOKIES: ${{ secrets.YOUTUBE_COOKIES }}
+
         run: |
           set -euo pipefail
 
-          mkdir -p downloads
+          if [ -z "${YOUTUBE_COOKIES:-}" ]; then
+            echo "ERROR: YOUTUBE_COOKIES secret is missing"
+            exit 1
+          fi
+
+          if [ ! -s youtube_urls.txt ]; then
+            echo "ERROR: youtube_urls.txt is missing or empty"
+            exit 1
+          fi
+
+          COOKIE_FILE="$(mktemp)"
+
+          chmod 600 "$COOKIE_FILE"
+
+          trap 'rm -f "$COOKIE_FILE"' EXIT
+
+          printf '%s\n' "$YOUTUBE_COOKIES" \
+            | sed 's/\r$//' > "$COOKIE_FILE"
+
+          echo "Starting YouTube downloads"
 
           yt-dlp \
-          --js-runtimes deno \
-          --batch-file youtube_urls.txt \
-          --no-playlist \
-          --retries 5 \
-          --fragment-retries 5 \
-          --format "bv*[height<=2160]+ba/b[height<=2160]" \
-          --merge-output-format mkv \
-          --windows-filenames \
-          --trim-filenames 180 \
-          --output "downloads/%(title)s [%(id)s].%(ext)s"
+            --cookies "$COOKIE_FILE" \
+            --js-runtimes deno \
+            --batch-file youtube_urls.txt \
+            --no-playlist \
+            --newline \
+            --retries 5 \
+            --fragment-retries 5 \
+            --socket-timeout 60 \
+            --format "bv*[height<=2160]+ba/b[height<=2160]" \
+            --merge-output-format mkv \
+            --windows-filenames \
+            --trim-filenames 180 \
+            --output "downloads/%(title)s [%(id)s].%(ext)s"
+
+          echo "Download completed successfully"
 
           ls -lh downloads/
 
-      # 6. Convert to browser-compatible MP4
-      - name: Convert videos
+          du -sh downloads/
+
+      # ==========================================
+      # 7. Convert Videos to MP4
+      # ==========================================
+
+      - name: Convert videos to MP4
         shell: bash
         run: |
           set -euo pipefail
 
           shopt -s nullglob
 
-          for input in downloads/*; do
+          files=(downloads/*)
+
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "ERROR: No downloaded videos found"
+            exit 1
+          fi
+
+          for input in "${files[@]}"; do
 
             filename="$(basename "$input")"
+
             name="${filename%.*}"
 
-            echo "Processing: $filename"
+            echo "=================================="
+            echo "Converting: $filename"
+            echo "=================================="
 
             ffmpeg \
               -nostdin \
               -hide_banner \
               -loglevel warning \
+              -stats \
               -y \
               -i "$input" \
               -map 0:v:0 \
@@ -124,33 +194,43 @@ jobs:
 
           done
 
+          echo "Video conversion completed"
+
           ls -lh videos/
 
-      # 7. Generate video manifest
-      - name: Generate video library
+          du -sh videos/
+
+      # ==========================================
+      # 8. Generate Video Manifest
+      # ==========================================
+
+      - name: Generate video library manifest
+        shell: bash
         run: |
           python <<'PY'
+
           import json
           from pathlib import Path
 
           directory = Path("videos")
 
-          videos = [
-              {
+          videos = []
+
+          for file in sorted(directory.glob("*.mp4")):
+
+              videos.append({
                   "title": file.stem,
-                  "file": file.name
-              }
-              for file in sorted(directory.glob("*.mp4"))
-          ]
+                  "file": file.name,
+                  "size_bytes": file.stat().st_size
+              })
 
           if not videos:
-              raise RuntimeError("No videos downloaded")
+              raise RuntimeError("No MP4 videos found")
 
-          with open(
-              directory / "manifest.json",
-              "w",
-              encoding="utf-8"
-          ) as file:
+          manifest = directory / "manifest.json"
+
+          with manifest.open("w", encoding="utf-8") as file:
+
               json.dump(
                   videos,
                   file,
@@ -159,11 +239,29 @@ jobs:
               )
 
           print(f"Total videos: {len(videos)}")
+
+          print(f"Manifest created: {manifest}")
+
           PY
 
-      # 8. Build Docker image
-      - name: Build Docker image
+      # ==========================================
+      # 9. Check Available Disk Space
+      # ==========================================
+
+      - name: Check disk space
         run: |
+          df -h
+          du -sh videos/
+
+      # ==========================================
+      # 10. Build Docker Image
+      # ==========================================
+
+      - name: Build Docker image
+        shell: bash
+        run: |
+          set -euo pipefail
+
           docker build \
             --platform linux/amd64 \
             -t video-player:1.0 \
@@ -171,20 +269,71 @@ jobs:
 
           docker images video-player
 
-      # 9. Export Docker image
-      - name: Save Docker image
+      # ==========================================
+      # 11. Test Docker Image
+      # ==========================================
+
+      - name: Test Docker image
+        shell: bash
         run: |
+          set -euo pipefail
+
+          docker run -d \
+            --name video-player-test \
+            -p 127.0.0.1:8080:80 \
+            video-player:1.0
+
+          trap 'docker rm -f video-player-test >/dev/null 2>&1 || true' EXIT
+
+          curl \
+            --fail \
+            --retry 10 \
+            --retry-connrefused \
+            --retry-delay 2 \
+            http://localhost:8080/ \
+            -o /dev/null
+
+          curl \
+            --fail \
+            http://localhost:8080/videos/manifest.json
+
+          echo "Docker image test successful"
+
+      # ==========================================
+      # 12. Export Docker Image
+      # ==========================================
+
+      - name: Export Docker image
+        shell: bash
+        run: |
+          set -euo pipefail
+
           docker save \
             -o video-player.tar \
             video-player:1.0
 
           ls -lh video-player.tar
 
-      # 10. Compress and split into 20 MB chunks
-      - name: Split Docker image using 7-Zip
+      # ==========================================
+      # 13. Remove Previous Output
+      # ==========================================
+
+      - name: Clean previous output
         run: |
+          mkdir -p output
+
           rm -f output/video-player.7z.*
           rm -f output/SHA256SUMS.txt
+          rm -f output/BUILD_INFO.txt
+
+      # ==========================================
+      # 14. Compress and Split into 20 MiB
+      # ==========================================
+
+      - name: Compress and split Docker image
+        shell: bash
+        run: |
+          set -euo pipefail
 
           7z a \
             -t7z \
@@ -193,25 +342,95 @@ jobs:
             output/video-player.7z \
             video-player.tar
 
+          echo "Generated archive chunks:"
+
           ls -lh output/
 
-      # 11. Validate archive
+          echo "Total chunks:"
+
+          find output \
+            -maxdepth 1 \
+            -name 'video-player.7z.*' \
+            | wc -l
+
+      # ==========================================
+      # 15. Validate Split Archive
+      # ==========================================
+
       - name: Validate 7-Zip archive
+        shell: bash
         run: |
+          set -euo pipefail
+
           7z t output/video-player.7z.001
 
-      # 12. Generate checksums
-      - name: Generate SHA256 checksums
+          echo "Archive validation successful"
+
+      # ==========================================
+      # 16. Generate SHA256 Checksums
+      # ==========================================
+
+      - name: Generate checksums
+        shell: bash
         run: |
+          set -euo pipefail
+
           cd output
 
-          sha256sum video-player.7z.* > SHA256SUMS.txt
+          sha256sum video-player.7z.* \
+            > SHA256SUMS.txt
 
-          cat SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
 
-      # 13. Push chunks into repository
-      - name: Commit and push chunks
+      # ==========================================
+      # 17. Generate Build Information
+      # ==========================================
+
+      - name: Generate build information
+        shell: bash
         run: |
+          set -euo pipefail
+
+          {
+            echo "Docker Video Player"
+            echo "==================="
+            echo "Image: video-player:1.0"
+            echo "Architecture: linux/amd64"
+            echo "Container port: 80"
+            echo "Maximum resolution: 2160p"
+            echo "Video codec: H.264"
+            echo "Audio codec: AAC"
+            echo "Archive: 7-Zip"
+            echo "Chunk size: 20 MiB"
+            echo "Build date: $(date -u)"
+            echo "Git commit: ${GITHUB_SHA}"
+            echo "Workflow run: ${GITHUB_RUN_ID}"
+            echo ""
+            echo "Total videos:"
+            find videos -name '*.mp4' | wc -l
+            echo ""
+            echo "Docker TAR size:"
+            du -h video-player.tar
+            echo ""
+            echo "Compressed output size:"
+            du -sh output/
+            echo ""
+            echo "Total archive chunks:"
+            find output -name 'video-player.7z.*' | wc -l
+
+          } > output/BUILD_INFO.txt
+
+          cat output/BUILD_INFO.txt
+
+      # ==========================================
+      # 18. Commit and Push Output
+      # ==========================================
+
+      - name: Push chunks to GitHub
+        shell: bash
+        run: |
+          set -euo pipefail
+
           git config user.name "github-actions[bot]"
 
           git config user.email \
@@ -220,21 +439,50 @@ jobs:
           git add -A output/
 
           if git diff --cached --quiet; then
+
             echo "No changes to commit"
+
           else
-            git commit -m "Build offline video player image"
+
+            git commit -m "Build offline video player - Run ${GITHUB_RUN_NUMBER}"
+
             git push origin "HEAD:${GITHUB_REF_NAME}"
+
           fi
 
-      # 14. Build summary
-      - name: Build summary
+      # ==========================================
+      # 19. Generate GitHub Actions Summary
+      # ==========================================
+
+      - name: Generate build summary
+        shell: bash
         run: |
-          echo "## Video Player Build" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "## Offline Video Player Build"
+            echo ""
+            echo "**Status:** Successful"
+            echo ""
+            echo '```text'
+            cat output/BUILD_INFO.txt
+            echo '```'
+            echo ""
+            echo "### Generated files"
+            echo '```text'
+            ls -lh output/
+            echo '```'
 
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          } >> "$GITHUB_STEP_SUMMARY"
 
-          du -sh videos/ >> "$GITHUB_STEP_SUMMARY"
+      # ==========================================
+      # 20. Cleanup
+      # ==========================================
 
-          ls -lh output/ >> "$GITHUB_STEP_SUMMARY"
+      - name: Cleanup temporary files
+        if: always()
+        run: |
+          rm -rf downloads/
+          rm -rf videos/
+          rm -f video-player.tar
 
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          docker rm -f video-player-test \
+            2>/dev/null || true
