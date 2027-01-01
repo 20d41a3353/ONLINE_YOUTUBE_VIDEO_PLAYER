@@ -1,0 +1,227 @@
+name: Build Offline Video Player
+
+on:
+  workflow_dispatch:
+
+  push:
+    paths:
+      - 'youtube_urls.txt'
+      - 'Dockerfile'
+      - '.github/workflows/build-video-player.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: video-player-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-video-player:
+
+    runs-on: ubuntu-latest
+
+    timeout-minutes: 360
+
+    steps:
+
+      # 1. Checkout repository
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # 2. Setup Python
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      # 3. Install required packages
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+
+          sudo apt-get install -y \
+            ffmpeg \
+            p7zip-full
+
+          python -m pip install --upgrade pip
+
+          python -m pip install --upgrade \
+            "yt-dlp[default]"
+
+          yt-dlp --version
+          ffmpeg -version
+          docker --version
+
+      # 4. Create required directories
+      - name: Create directories
+        run: |
+          mkdir -p downloads
+          mkdir -p videos
+          mkdir -p output
+
+      # 5. Download high-resolution videos
+      - name: Download YouTube videos
+        run: |
+          yt-dlp \
+            --batch-file youtube_urls.txt \
+            --no-playlist \
+            --no-progress \
+            --retries 5 \
+            --fragment-retries 5 \
+            --format "bv*[height<=2160]+ba/b[height<=2160]" \
+            --merge-output-format mkv \
+            --windows-filenames \
+            --trim-filenames 180 \
+            --output "downloads/%(title)s [%(id)s].%(ext)s"
+
+      # 6. Convert to browser-compatible MP4
+      - name: Convert videos
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          shopt -s nullglob
+
+          for input in downloads/*; do
+
+            filename="$(basename "$input")"
+            name="${filename%.*}"
+
+            echo "Processing: $filename"
+
+            ffmpeg \
+              -nostdin \
+              -hide_banner \
+              -loglevel warning \
+              -y \
+              -i "$input" \
+              -map 0:v:0 \
+              -map '0:a:0?' \
+              -c:v libx264 \
+              -preset fast \
+              -crf 18 \
+              -pix_fmt yuv420p \
+              -c:a aac \
+              -b:a 192k \
+              -movflags +faststart \
+              "videos/${name}.mp4"
+
+            rm -f "$input"
+
+          done
+
+          ls -lh videos/
+
+      # 7. Generate video manifest
+      - name: Generate video library
+        run: |
+          python <<'PY'
+          import json
+          from pathlib import Path
+
+          directory = Path("videos")
+
+          videos = [
+              {
+                  "title": file.stem,
+                  "file": file.name
+              }
+              for file in sorted(directory.glob("*.mp4"))
+          ]
+
+          if not videos:
+              raise RuntimeError("No videos downloaded")
+
+          with open(
+              directory / "manifest.json",
+              "w",
+              encoding="utf-8"
+          ) as file:
+              json.dump(
+                  videos,
+                  file,
+                  indent=4,
+                  ensure_ascii=False
+              )
+
+          print(f"Total videos: {len(videos)}")
+          PY
+
+      # 8. Build Docker image
+      - name: Build Docker image
+        run: |
+          docker build \
+            --platform linux/amd64 \
+            -t video-player:1.0 \
+            .
+
+          docker images video-player
+
+      # 9. Export Docker image
+      - name: Save Docker image
+        run: |
+          docker save \
+            -o video-player.tar \
+            video-player:1.0
+
+          ls -lh video-player.tar
+
+      # 10. Compress and split into 20 MB chunks
+      - name: Split Docker image using 7-Zip
+        run: |
+          rm -f output/video-player.7z.*
+          rm -f output/SHA256SUMS.txt
+
+          7z a \
+            -t7z \
+            -mx=1 \
+            -v20m \
+            output/video-player.7z \
+            video-player.tar
+
+          ls -lh output/
+
+      # 11. Validate archive
+      - name: Validate 7-Zip archive
+        run: |
+          7z t output/video-player.7z.001
+
+      # 12. Generate checksums
+      - name: Generate SHA256 checksums
+        run: |
+          cd output
+
+          sha256sum video-player.7z.* > SHA256SUMS.txt
+
+          cat SHA256SUMS.txt
+
+      # 13. Push chunks into repository
+      - name: Commit and push chunks
+        run: |
+          git config user.name "github-actions[bot]"
+
+          git config user.email \
+            "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -A output/
+
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+          else
+            git commit -m "Build offline video player image"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+          fi
+
+      # 14. Build summary
+      - name: Build summary
+        run: |
+          echo "## Video Player Build" >> "$GITHUB_STEP_SUMMARY"
+
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+          du -sh videos/ >> "$GITHUB_STEP_SUMMARY"
+
+          ls -lh output/ >> "$GITHUB_STEP_SUMMARY"
+
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
