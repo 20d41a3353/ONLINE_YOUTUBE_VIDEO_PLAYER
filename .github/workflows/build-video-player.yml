@@ -68,18 +68,25 @@ jobs:
 
       # 5. Download high-resolution videos
       - name: Download YouTube videos
+        shell: bash
         run: |
+          set -euo pipefail
+
+          mkdir -p downloads
+
           yt-dlp \
-            --batch-file youtube_urls.txt \
-            --no-playlist \
-            --no-progress \
-            --retries 5 \
-            --fragment-retries 5 \
-            --format "bv*[height<=2160]+ba/b[height<=2160]" \
-            --merge-output-format mkv \
-            --windows-filenames \
-            --trim-filenames 180 \
-            --output "downloads/%(title)s [%(id)s].%(ext)s"
+          --js-runtimes deno \
+          --batch-file youtube_urls.txt \
+          --no-playlist \
+          --retries 5 \
+          --fragment-retries 5 \
+          --format "bv*[height<=2160]+ba/b[height<=2160]" \
+          --merge-output-format mkv \
+          --windows-filenames \
+          --trim-filenames 180 \
+          --output "downloads/%(title)s [%(id)s].%(ext)s"
+
+          ls -lh downloads/
 
       # 6. Convert to browser-compatible MP4
       - name: Convert videos
