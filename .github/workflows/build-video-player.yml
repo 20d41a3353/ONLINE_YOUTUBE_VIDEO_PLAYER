@@ -54,6 +54,7 @@ jobs:
           python -m pip install --upgrade \
             "yt-dlp[default]"
 
+          deno --version
           yt-dlp --version
           ffmpeg -version
           docker --version
